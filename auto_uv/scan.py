@@ -419,6 +419,16 @@ def _describe_guardrails(
     return " ".join(parts) if parts else "baseline-only"
 
 
+def _latest_reference_voltage_mv(
+    history: list[AutoUvProbeSummary],
+    fallback_voltage_mv: float | None,
+) -> float | None:
+    probe = _latest_non_companion_probe(history)
+    if probe is not None and probe.avg_voltage_mv is not None:
+        return float(probe.avg_voltage_mv)
+    return fallback_voltage_mv
+
+
 def _probe_voltage_candidate(
     *,
     reader,
@@ -1017,7 +1027,831 @@ def _build_voltage_scan_result(
     )
 
 
-def _run_auto_uv_voltage_scan_impl(  # pyright: ignore[reportGeneralTypeIssues]
+def _run_candidate_sweep(
+    *,
+    log,
+    reader,
+    flattened_plan,
+    start_voltage_mv,
+    stable_plan,
+    stable_voltage_mv,
+    stable_lock_clock_mhz,
+    stable_probe,
+    stable_history,
+    probe_history,
+    first_candidate_voltage_mv,
+    discovery_summary,
+    lock_clock_mhz,
+    q2rtx_config,
+    measured_clock_mhz,
+    nvml_session,
+    translated_gpu_policy,
+    runtime_default_plan,
+    clock_ceiling,
+    source_result,
+    min_performance_core_clock_pct,
+    min_search_voltage_mv,
+    preserve_vanilla_below_mv,
+    min_efficiency_stop_voltage_drop_pct,
+    efficiency_stop_streak,
+):
+    candidate_attempt_count = 0
+    failed_candidate_floor_mv = None
+    candidate_voltage_mv = int(first_candidate_voltage_mv)
+    non_improving_efficiency_streak = 0
+    pending_efficiency_stop_curve = None
+    while candidate_voltage_mv is not None:
+        candidate_attempt_count += 1
+        ratio = (
+            float(candidate_voltage_mv) / float(start_voltage_mv)
+            if int(start_voltage_mv) > 0
+            else 1.0
+        )
+        if ratio > _percent(AUTO_UV_VOLTAGE_PHASE_TUNING.coarse_voltage_pct):
+            phase = "coarse"
+        elif ratio > _percent(AUTO_UV_VOLTAGE_PHASE_TUNING.medium_voltage_pct):
+            phase = "medium"
+        else:
+            phase = "fine"
+        reference_actual_voltage_mv = _latest_reference_voltage_mv(
+            stable_history,
+            discovery_summary.avg_voltage_mv,
+        )
+        candidate = _make_curve_candidate(
+            flattened_plan,
+            candidate_voltage_mv=int(candidate_voltage_mv),
+            target_clock_mhz=int(lock_clock_mhz),
+            label=f"voltage={candidate_voltage_mv}mV phase={phase}",
+        )
+        previous_stable_probe_for_iteration = stable_probe
+        _log_user_candidate_intro(
+            log,
+            attempt=candidate_attempt_count,
+            stable_voltage_mv=int(stable_voltage_mv),
+            stable_lock_clock_mhz=int(stable_lock_clock_mhz),
+            candidate_voltage_mv=int(candidate.candidate_voltage_mv),
+            candidate_lock_clock_mhz=int(candidate.target_clock_mhz),
+            start_voltage_mv=int(start_voltage_mv),
+            min_search_voltage_mv=int(min_search_voltage_mv),
+            phase=phase,
+        )
+        _log_phase(
+            log,
+            "candidate",
+            f"{candidate_attempt_count} "
+            f"stable={stable_voltage_mv}mV@{stable_lock_clock_mhz}MHz "
+            f"try={candidate.candidate_voltage_mv}mV@{candidate.target_clock_mhz}MHz "
+            f"step={candidate.candidate_voltage_mv - stable_voltage_mv:+d}mV "
+            f"shape={candidate.label} "
+            + f"{_describe_guardrails(stable_history, min_performance_core_clock_pct=float(min_performance_core_clock_pct))}",
+        )
+        _log_vf_ascii_chart(
+            log,
+            plan=candidate.plan,
+            target_clock_mhz=candidate.target_clock_mhz,
+            candidate_voltage_mv=candidate.candidate_voltage_mv,
+        )
+        _log_vf_point_list(
+            log,
+            plan=candidate.plan,
+            label=(
+                f"candidate target={candidate.target_clock_mhz}MHz "
+                f"voltage={candidate.candidate_voltage_mv}mV"
+            ),
+        )
+        if clock_ceiling is not None:
+            clock_ceiling.retarget(
+                lock_clock_mhz=int(candidate.target_clock_mhz),
+                lock_voltage_mv=int(candidate.candidate_voltage_mv),
+            )
+            _log_phase(log, "ceiling", clock_ceiling.describe())
+        probe_summary, probe_result = _probe_voltage_candidate(
+            reader=reader,
+            candidate_plan=candidate.plan,
+            candidate_voltage_mv=candidate.candidate_voltage_mv,
+            lock_clock_mhz=candidate.target_clock_mhz,
+            q2rtx_config=_stability_probe_config_for_voltage_band(
+                q2rtx_config,
+                initial_target_voltage_mv=int(start_voltage_mv),
+                candidate_voltage_mv=int(candidate.candidate_voltage_mv),
+            ),
+            stable_history=stable_history,
+            initial_probe_clock_mhz=measured_clock_mhz,
+            nvml_session=nvml_session,
+            log=log,
+            phase_label="candidate",
+            power_limit_w=translated_gpu_policy.get("power_limit_w"),
+            use_power_limit_floor=(candidate_attempt_count <= 1),
+            min_performance_core_clock_pct=float(min_performance_core_clock_pct),
+            reset_plan=runtime_default_plan,
+        )
+        probe_history.append(probe_summary)
+        _log_benchmark(
+            log,
+            phase="candidate",
+            probe=probe_summary,
+            reference_probe=discovery_summary,
+            reference_label="initial",
+        )
+
+        if not probe_result.success:
+            failed_voltage_mv = int(candidate.candidate_voltage_mv)
+            low_frequency_failure = str(probe_result.reason).startswith(
+                ("telemetry-live-core_clock", "telemetry-live-core_clock-avg")
+            )
+            if low_frequency_failure:
+                apply_plan(reader, stable_plan)
+                reader.refresh_points()
+                restored_live_mv = nvml_session.read_live_voltage_mv()
+                _log_phase(
+                    log,
+                    "final",
+                    f"low-frequency fail at {candidate.candidate_voltage_mv}mV; "
+                    f"finishing with previous stable {stable_voltage_mv}mV@{stable_lock_clock_mhz}MHz "
+                    f"restored-live-voltage={restored_live_mv if restored_live_mv is not None else 'n/a'}",
+                )
+                _log_user_candidate_result(
+                    log,
+                    attempt=candidate_attempt_count,
+                    decision="STOPPED",
+                    reason="This voltage could not hold the target core clock. The previous stable curve was restored.",
+                    initial_probe=discovery_summary,
+                    previous_probe=previous_stable_probe_for_iteration,
+                    candidate_probe=probe_summary,
+                    restored_voltage_mv=int(stable_voltage_mv),
+                    restored_lock_clock_mhz=int(stable_lock_clock_mhz),
+                )
+                break
+            recovery_candidate, recovery_summary, recovery_result = (
+                _probe_stabilization_search(
+                    reader=reader,
+                    plan_source=source_result["plan"],
+                    failure_voltage_mv=failed_voltage_mv,
+                    failure_live_voltage_mv=probe_summary.live_voltage_after_mv,
+                    minimum_candidate_voltage_mv=_next_higher_voltage_bin(
+                        source_result["plan"], int(failed_voltage_mv)
+                    ),
+                    target_clock_mhz=int(candidate.target_clock_mhz),
+                    q2rtx_config=q2rtx_config,
+                    stable_history=stable_history,
+                    nvml_session=nvml_session,
+                    clock_ceiling=clock_ceiling,
+                    log=log,
+                    probe_history=probe_history,
+                    baseline_probe=discovery_summary,
+                    initial_target_voltage_mv=int(start_voltage_mv),
+                    initial_probe_clock_mhz=measured_clock_mhz,
+                    power_limit_w=translated_gpu_policy.get("power_limit_w"),
+                    min_performance_core_clock_pct=float(
+                        min_performance_core_clock_pct
+                    ),
+                    reset_plan=runtime_default_plan,
+                )
+            )
+            recovery_accepted = False
+            if (
+                recovery_candidate is not None
+                and recovery_summary is not None
+                and recovery_result is not None
+            ):
+                stable_plan = recovery_candidate.plan
+                stable_voltage_mv = int(recovery_candidate.candidate_voltage_mv)
+                stable_lock_clock_mhz = int(recovery_candidate.target_clock_mhz)
+                stable_probe = recovery_summary
+                if not recovery_summary.used_companion_load:
+                    stable_history.append(recovery_summary)
+                    _write_latest_verified_uv_result(
+                        plan=stable_plan,
+                        lock_clock_mhz=int(stable_lock_clock_mhz),
+                        voltage_mv=int(stable_voltage_mv),
+                        probe=stable_probe,
+                    )
+                _log_phase(
+                    log,
+                    "retest",
+                    "accepted " + _format_probe_summary(recovery_summary),
+                )
+                recovery_accepted = True
+
+            apply_plan(reader, stable_plan)
+            reader.refresh_points()
+            restored_live_mv = nvml_session.read_live_voltage_mv()
+            should_stop_descent = not recovery_accepted
+            _log_phase(
+                log,
+                "reject",
+                f"candidate={candidate.candidate_voltage_mv}mV "
+                f"shape={candidate.label} "
+                f"reason={probe_result.reason} "
+                f"probe={_format_probe_summary(probe_summary)} "
+                f"restored={stable_voltage_mv}mV "
+                f"restored-live-voltage={restored_live_mv if restored_live_mv is not None else 'n/a'}",
+            )
+            _log_user_candidate_result(
+                log,
+                attempt=candidate_attempt_count,
+                decision="REJECTED"
+                if should_stop_descent
+                else "REJECTED, THEN RECOVERED",
+                reason=(
+                    f"The probe failed: {probe_result.reason}. "
+                    + (
+                        "No safer replacement was found, so the scan will stop."
+                        if should_stop_descent
+                        else "A safer stable curve was found and will be used for the next step."
+                    )
+                ),
+                initial_probe=discovery_summary,
+                previous_probe=previous_stable_probe_for_iteration,
+                candidate_probe=probe_summary,
+                restored_voltage_mv=int(stable_voltage_mv),
+                restored_lock_clock_mhz=int(stable_lock_clock_mhz),
+            )
+            if should_stop_descent:
+                break
+            failed_candidate_floor_mv = int(candidate.candidate_voltage_mv)
+            candidate_voltage_mv = _next_search_candidate_voltage_mv(
+                plan=flattened_plan,
+                start_voltage_mv=int(start_voltage_mv),
+                stable_voltage_mv=int(stable_voltage_mv),
+                reference_actual_voltage_mv=_latest_reference_voltage_mv(
+                    stable_history,
+                    reference_actual_voltage_mv,
+                ),
+                preserve_vanilla_below_mv=preserve_vanilla_below_mv,
+                min_search_voltage_mv=min_search_voltage_mv,
+                failed_floor_voltage_mv=failed_candidate_floor_mv,
+            )
+            continue
+
+        evaluation_error = _evaluate_probe(
+            probe_summary,
+            stable_history=stable_history,
+            min_performance_core_clock_pct=float(min_performance_core_clock_pct),
+        )
+        if evaluation_error:
+            apply_plan(reader, stable_plan)
+            reader.refresh_points()
+            restored_live_mv = nvml_session.read_live_voltage_mv()
+            _log_phase(
+                log,
+                "reject",
+                f"{evaluation_error} "
+                f"candidate={candidate.candidate_voltage_mv}mV "
+                f"shape={candidate.label} "
+                f"probe={_format_probe_summary(probe_summary)} "
+                f"restored={stable_voltage_mv}mV "
+                f"restored-live-voltage={restored_live_mv if restored_live_mv is not None else 'n/a'}",
+            )
+            _log_user_candidate_result(
+                log,
+                attempt=candidate_attempt_count,
+                decision="REJECTED",
+                reason=f"This candidate passed the timedemo but failed a guardrail: {evaluation_error}. The previous stable curve was restored.",
+                initial_probe=discovery_summary,
+                previous_probe=previous_stable_probe_for_iteration,
+                candidate_probe=probe_summary,
+                restored_voltage_mv=int(stable_voltage_mv),
+                restored_lock_clock_mhz=int(stable_lock_clock_mhz),
+            )
+            failed_candidate_floor_mv = int(candidate.candidate_voltage_mv)
+            candidate_voltage_mv = _next_search_candidate_voltage_mv(
+                plan=flattened_plan,
+                start_voltage_mv=int(start_voltage_mv),
+                stable_voltage_mv=int(stable_voltage_mv),
+                reference_actual_voltage_mv=reference_actual_voltage_mv,
+                preserve_vanilla_below_mv=preserve_vanilla_below_mv,
+                min_search_voltage_mv=min_search_voltage_mv,
+                failed_floor_voltage_mv=failed_candidate_floor_mv,
+            )
+            continue
+
+        previous_stable_probe = stable_probe
+        efficiency_delta = _temperature_normalized_efficiency_delta(
+            previous_stable_probe,
+            probe_summary,
+        )
+        power_up_efficiency_down = _is_power_up_efficiency_down_regression(
+            previous_stable_probe,
+            probe_summary,
+            efficiency_delta,
+        )
+        stable_plan = candidate.plan
+        stable_voltage_mv = int(candidate.candidate_voltage_mv)
+        stable_lock_clock_mhz = int(candidate.target_clock_mhz)
+        stable_probe = probe_summary
+        if not probe_summary.used_companion_load:
+            stable_history.append(probe_summary)
+            _write_latest_verified_uv_result(
+                plan=stable_plan,
+                lock_clock_mhz=int(stable_lock_clock_mhz),
+                voltage_mv=int(stable_voltage_mv),
+                probe=stable_probe,
+            )
+
+        efficiency_improved = efficiency_delta.get("improved")
+        measured_voltage_close_to_requested = bool(
+            efficiency_delta.get("measured_voltage_close_to_requested")
+        )
+        voltage_drop_from_start_pct = (
+            (
+                (float(start_voltage_mv) - float(candidate.candidate_voltage_mv))
+                / float(start_voltage_mv)
+            )
+            * 100.0
+            if int(start_voltage_mv) > 0
+            else 0.0
+        )
+        efficiency_stop_allowed = float(voltage_drop_from_start_pct) >= float(
+            min_efficiency_stop_voltage_drop_pct
+        )
+        efficiency_stop_candidate = (
+            efficiency_stop_streak > 0
+            and (efficiency_improved is False or power_up_efficiency_down)
+            and measured_voltage_close_to_requested
+        )
+        if efficiency_stop_candidate:
+            non_improving_efficiency_streak += 1
+        elif efficiency_improved is True:
+            non_improving_efficiency_streak = 0
+            pending_efficiency_stop_curve = None
+        else:
+            non_improving_efficiency_streak = 0
+
+        if (
+            efficiency_stop_candidate
+            and efficiency_stop_allowed
+            and pending_efficiency_stop_curve is not None
+            and non_improving_efficiency_streak > efficiency_stop_streak
+        ):
+            efficiency_confirmations = max(0, non_improving_efficiency_streak - 1)
+            delta_pct = efficiency_delta.get("delta_pct")
+            use_current_curve = (
+                not power_up_efficiency_down
+                and delta_pct is not None
+                and float(delta_pct) >= 0.0
+            )
+            if use_current_curve:
+                stop_decision = "ACCEPTED, THEN STOPPED"
+                stop_reason = (
+                    "This candidate passed and still slightly improved "
+                    "temperature-normalized FPS per watt, but the gain is now "
+                    "below the scan threshold. PenguinBurner is stopping here "
+                    "and using this lower-voltage curve."
+                )
+                stop_previous_probe = previous_stable_probe
+            else:
+                stable_plan = pending_efficiency_stop_curve["plan"]
+                stable_voltage_mv = int(pending_efficiency_stop_curve["voltage_mv"])
+                stable_lock_clock_mhz = int(
+                    pending_efficiency_stop_curve["lock_clock_mhz"]
+                )
+                stable_probe = pending_efficiency_stop_curve["probe"]
+                stop_decision = "ACCEPTED, THEN STOPPED AT PREVIOUS STEP"
+                stop_reason = (
+                    "This candidate passed, but temperature-normalized FPS per watt "
+                    "failed to improve for a second effective voltage drop. "
+                    "PenguinBurner is using the previous stable curve."
+                )
+                stop_previous_probe = pending_efficiency_stop_curve["probe"]
+            _log_phase(
+                log,
+                "final",
+                "temperature-normalized fps_per_w stopped improving "
+                f"confirmations={efficiency_confirmations}/{efficiency_stop_streak} "
+                f"candidate={candidate.candidate_voltage_mv}mV "
+                f"using-current={str(use_current_curve).lower()} "
+                f"final={stable_voltage_mv}mV@{stable_lock_clock_mhz}MHz "
+                f"delta={efficiency_delta['delta_fps_per_w'] if efficiency_delta['delta_fps_per_w'] is not None else 'n/a'} "
+                f"delta_pct={efficiency_delta['delta_pct'] if efficiency_delta['delta_pct'] is not None else 'n/a'} "
+                f"requested-voltage-drop={efficiency_delta['requested_voltage_drop_mv'] if efficiency_delta['requested_voltage_drop_mv'] is not None else 'n/a'}mV "
+                f"measured-voltage-drop={efficiency_delta['measured_voltage_drop_mv'] if efficiency_delta['measured_voltage_drop_mv'] is not None else 'n/a'}mV "
+                f"temp-normalized-at={efficiency_delta['reference_temperature_c'] if efficiency_delta['reference_temperature_c'] is not None else 'n/a'}C",
+            )
+            _log_user_candidate_result(
+                log,
+                attempt=candidate_attempt_count,
+                decision=stop_decision,
+                reason=stop_reason,
+                initial_probe=discovery_summary,
+                previous_probe=stop_previous_probe,
+                candidate_probe=probe_summary,
+                restored_voltage_mv=int(stable_voltage_mv),
+                restored_lock_clock_mhz=int(stable_lock_clock_mhz),
+            )
+            break
+
+        if efficiency_improved is True:
+            accepted_reason = (
+                "This candidate passed stability, clock guardrails, and "
+                "temperature-normalized FPS per watt still improved. "
+                "PenguinBurner will try the next lower voltage."
+            )
+        elif efficiency_stop_candidate:
+            pending_efficiency_stop_curve = {
+                "plan": stable_plan,
+                "voltage_mv": int(stable_voltage_mv),
+                "lock_clock_mhz": int(stable_lock_clock_mhz),
+                "probe": stable_probe,
+            }
+            stop_floor_text = f"{float(min_efficiency_stop_voltage_drop_pct):.1f}%"
+            if power_up_efficiency_down:
+                accepted_reason = (
+                    "This candidate passed stability and clock guardrails, but "
+                    "measured voltage went lower while temperature-normalized power rose "
+                    "and FPS per watt fell. PenguinBurner will still probe "
+                    f"{efficiency_stop_streak} more lower-voltage step(s) to confirm; "
+                    "if those also fail to improve, this curve will be used as final."
+                )
+            else:
+                accepted_reason = (
+                    "This candidate passed stability and clock guardrails, but "
+                    "temperature-normalized FPS per watt did not improve enough. "
+                    f"PenguinBurner will probe {efficiency_stop_streak} more lower-voltage "
+                    "step(s) to confirm; if those also fail to improve, this curve will be used as final."
+                )
+            if not efficiency_stop_allowed:
+                accepted_reason += (
+                    f" Early FPS/W stopping is disabled until the scan reaches at least "
+                    f"{stop_floor_text} below the starting voltage; this step is only "
+                    f"{float(voltage_drop_from_start_pct):.1f}% below start."
+                )
+        elif efficiency_improved is False and not measured_voltage_close_to_requested:
+            requested_drop = efficiency_delta.get("requested_voltage_drop_mv")
+            measured_drop = efficiency_delta.get("measured_voltage_drop_mv")
+            requested_drop_text = (
+                f"{float(requested_drop):.1f}mV"
+                if requested_drop is not None
+                else "not available"
+            )
+            measured_drop_text = (
+                f"{float(measured_drop):.1f}mV"
+                if measured_drop is not None
+                else "not available"
+            )
+            accepted_reason = (
+                "This candidate passed stability and clock guardrails. "
+                "The requested voltage dropped, but measured loaded voltage did not "
+                f"follow it closely enough (requested {requested_drop_text}, measured {measured_drop_text}), so the FPS/W stop "
+                "rule is ignored for this step and PenguinBurner will try the next lower voltage."
+            )
+        else:
+            accepted_reason = (
+                "This candidate passed stability and clock guardrails. "
+                "PenguinBurner could not compute temperature-normalized FPS per watt "
+                "for this step, so it will try the next lower voltage."
+            )
+        _log_phase(
+            log,
+            "accept",
+            f"shape={candidate.label} "
+            + _format_probe_summary(probe_summary)
+            + " "
+            + _describe_guardrails(
+                stable_history,
+                min_performance_core_clock_pct=float(min_performance_core_clock_pct),
+            ),
+        )
+        _log_user_candidate_result(
+            log,
+            attempt=candidate_attempt_count,
+            decision="ACCEPTED",
+            reason=accepted_reason,
+            initial_probe=discovery_summary,
+            previous_probe=previous_stable_probe,
+            candidate_probe=probe_summary,
+            restored_voltage_mv=int(stable_voltage_mv),
+            restored_lock_clock_mhz=int(stable_lock_clock_mhz),
+        )
+        candidate_voltage_mv = _next_search_candidate_voltage_mv(
+            plan=flattened_plan,
+            start_voltage_mv=int(start_voltage_mv),
+            stable_voltage_mv=int(stable_voltage_mv),
+            reference_actual_voltage_mv=_latest_reference_voltage_mv(
+                stable_history,
+                reference_actual_voltage_mv,
+            ),
+            preserve_vanilla_below_mv=preserve_vanilla_below_mv,
+            min_search_voltage_mv=min_search_voltage_mv,
+            failed_floor_voltage_mv=failed_candidate_floor_mv,
+        )
+        continue
+
+    return {
+        "stable_plan": stable_plan,
+        "stable_voltage_mv": stable_voltage_mv,
+        "stable_lock_clock_mhz": stable_lock_clock_mhz,
+        "stable_probe": stable_probe,
+    }
+
+
+def _run_final_verification_and_save(
+    *,
+    log,
+    reader,
+    stable_plan,
+    stable_voltage_mv,
+    stable_lock_clock_mhz,
+    stable_probe,
+    stable_history,
+    probe_history,
+    q2rtx_config,
+    final_verification_duration_s,
+    source_result,
+    start_voltage_mv,
+    measured_clock_mhz,
+    nvml_session,
+    clock_ceiling,
+    discovery_summary,
+    translated_gpu_policy,
+    min_performance_core_clock_pct,
+    runtime_default_plan,
+    final_clock_drop_margin_pct,
+):
+    _log_phase(
+        log,
+        "final",
+        f"last-stable={stable_voltage_mv}mV@{stable_lock_clock_mhz}MHz",
+    )
+    last_stable_path = _write_uv_result_snapshot(
+        plan=stable_plan,
+        lock_clock_mhz=int(stable_lock_clock_mhz),
+        voltage_mv=int(stable_voltage_mv),
+        probe=stable_probe,
+        reason="last-stable",
+    )
+    _log_phase(log, "final", f"last-stable-saved={last_stable_path}")
+    final_voltage_mv = stable_voltage_mv
+    final_lock_clock_mhz = stable_lock_clock_mhz
+    final_plan = stable_plan
+    final_stable_path = _write_stable_uv_result(
+        plan=final_plan,
+        lock_clock_mhz=int(final_lock_clock_mhz),
+        voltage_mv=int(final_voltage_mv),
+        probe=stable_probe,
+        label="final",
+    )
+    _log_phase(log, "final", f"stable-config-saved={final_stable_path}")
+    final_saved_path = _write_saved_uv_state(
+        plan=final_plan,
+        lock_clock_mhz=int(final_lock_clock_mhz),
+        voltage_mv=int(final_voltage_mv),
+        probe=stable_probe,
+        label="best-undervolt",
+    )
+    _log_phase(log, "final", f"saved={final_saved_path}")
+    if final_plan is not None:
+        apply_plan(reader, final_plan)
+        reader.refresh_points()
+    final_q2rtx_duration_s, final_cuda_duration_s = _budget_final_probe_durations(
+        int(final_verification_duration_s)
+    )
+    final_verify_config = _normalize_probe_config(
+        replace(
+            q2rtx_config,
+            timedemo_loops=None,
+            duration_s=int(final_q2rtx_duration_s),
+            companion_command=_cuda_bruteforce_companion_command(
+                gpu_index=int(q2rtx_config.gpu_index),
+                duration_s=int(final_cuda_duration_s),
+            ),
+            single_pass_timeout_s=max(
+                float(q2rtx_config.single_pass_timeout_s),
+                float(final_verification_duration_s)
+                + AUTO_UV_PROBE_TUNING.long_timeout_buffer_s,
+            ),
+        )
+    )
+    final_probe = None
+    while (
+        final_plan is not None
+        and final_voltage_mv is not None
+        and final_lock_clock_mhz is not None
+    ):
+        _log_phase(
+            log,
+            "final-verify",
+            f"starting total-duration={int(final_verification_duration_s)}s "
+            f"q2rtx-duration={int(final_q2rtx_duration_s)}s "
+            f"cuda-duration={int(final_cuda_duration_s)}s "
+            f"target={final_lock_clock_mhz}MHz voltage={final_voltage_mv}mV",
+        )
+        _log_user_stage(
+            log,
+            "Final long verification",
+            [
+                f"Candidate chosen for final check: {int(final_lock_clock_mhz)}MHz at {int(final_voltage_mv)}mV.",
+                f"Running about {int(final_q2rtx_duration_s)}s of Q2RTX plus {int(final_cuda_duration_s)}s of CUDA load.",
+                "If this fails, PenguinBurner will try to recover to the nearest safer stable curve.",
+            ],
+        )
+        if clock_ceiling is not None:
+            clock_ceiling.retarget(
+                lock_clock_mhz=int(final_lock_clock_mhz),
+                lock_voltage_mv=int(final_voltage_mv),
+            )
+            _log_phase(log, "ceiling", clock_ceiling.describe())
+        final_probe, final_result = _probe_voltage_candidate(
+            reader=reader,
+            candidate_plan=final_plan,
+            candidate_voltage_mv=int(final_voltage_mv),
+            lock_clock_mhz=int(final_lock_clock_mhz),
+            q2rtx_config=final_verify_config,
+            stable_history=stable_history,
+            initial_probe_clock_mhz=measured_clock_mhz,
+            nvml_session=nvml_session,
+            log=log,
+            phase_label="final-verify",
+            power_limit_w=translated_gpu_policy.get("power_limit_w"),
+            min_performance_core_clock_pct=float(min_performance_core_clock_pct),
+            reset_plan=runtime_default_plan,
+        )
+        probe_history.append(final_probe)
+        _log_benchmark(
+            log,
+            phase="final-verify",
+            probe=final_probe,
+            reference_probe=discovery_summary,
+            reference_label="initial",
+        )
+        if final_result.success:
+            final_error = _evaluate_probe(
+                final_probe,
+                stable_history=stable_history,
+                min_performance_core_clock_pct=float(min_performance_core_clock_pct),
+            )
+            if not final_error:
+                _write_latest_verified_uv_result(
+                    plan=final_plan,
+                    lock_clock_mhz=int(final_lock_clock_mhz),
+                    voltage_mv=int(final_voltage_mv),
+                    probe=final_probe,
+                )
+                break
+            _log_phase(log, "final-verify", f"rejected {final_error}")
+        recovery_candidate, recovery_summary, recovery_result = (
+            _probe_stabilization_search(
+                reader=reader,
+                plan_source=source_result["plan"],
+                failure_voltage_mv=int(final_voltage_mv),
+                failure_live_voltage_mv=final_probe.live_voltage_after_mv,
+                minimum_candidate_voltage_mv=_next_higher_voltage_bin(
+                    source_result["plan"], int(final_voltage_mv)
+                ),
+                target_clock_mhz=int(final_lock_clock_mhz),
+                q2rtx_config=q2rtx_config,
+                stable_history=stable_history,
+                nvml_session=nvml_session,
+                clock_ceiling=clock_ceiling,
+                log=log,
+                probe_history=probe_history,
+                baseline_probe=discovery_summary,
+                initial_target_voltage_mv=int(start_voltage_mv),
+                initial_probe_clock_mhz=measured_clock_mhz,
+                power_limit_w=translated_gpu_policy.get("power_limit_w"),
+                min_performance_core_clock_pct=float(min_performance_core_clock_pct),
+                reset_plan=runtime_default_plan,
+            )
+        )
+        if (
+            recovery_candidate is None
+            or recovery_summary is None
+            or recovery_result is None
+        ):
+            raise AutoUvError(
+                "final long verification failed and stabilization recovery could not find a stable point"
+            )
+        final_plan = recovery_candidate.plan
+        final_voltage_mv = int(recovery_candidate.candidate_voltage_mv)
+        final_lock_clock_mhz = int(recovery_candidate.target_clock_mhz)
+        stable_plan = final_plan
+        stable_voltage_mv = final_voltage_mv
+        stable_lock_clock_mhz = final_lock_clock_mhz
+        stable_probe = recovery_summary
+        if not recovery_summary.used_companion_load:
+            stable_history.append(recovery_summary)
+            _write_latest_verified_uv_result(
+                plan=stable_plan,
+                lock_clock_mhz=int(stable_lock_clock_mhz),
+                voltage_mv=int(stable_voltage_mv),
+                probe=stable_probe,
+            )
+    if final_plan is None or final_voltage_mv is None or final_lock_clock_mhz is None:
+        raise AutoUvError("final verification did not produce a final curve")
+    snapshot_path = _write_final_curve_snapshot(
+        plan=final_plan,
+        lock_clock_mhz=int(final_lock_clock_mhz),
+        voltage_mv=int(final_voltage_mv),
+        probe=final_probe,
+    )
+    fan_tuning_result = write_auto_uv_fan_payload(
+        final_probe=final_probe,
+        probes=probe_history,
+    )
+    if fan_tuning_result is not None:
+        if fan_tuning_result.blocked:
+            loaded_temp = fan_tuning_result.payload.get("loaded_temperature_c")
+            limit_temp = fan_tuning_result.payload.get(
+                "max_stock_curve_load_temperature_c"
+            )
+            loaded_text = _format_user_value(loaded_temp, "C")
+            limit_text = _format_user_value(limit_temp, "C")
+            reason = fan_tuning_result.block_reason or "unknown"
+            _log_phase(
+                log,
+                "fan-tune",
+                f"curve-blocked reason={reason} loaded-temp={loaded_text} "
+                f"limit={limit_text} marker={fan_tuning_result.path}",
+            )
+            _log_user_stage(
+                log,
+                "Silent fan curve skipped",
+                [
+                    f"Final long-run load temperature was {loaded_text}.",
+                    f"The safety limit for generating a quieter fan curve is {limit_text}.",
+                    "PenguinBurner will not generate a silent fan curve because reducing fan speed here could overheat the GPU.",
+                ],
+            )
+        else:
+            _log_phase(
+                log,
+                "fan-tune",
+                f"curve-saved={fan_tuning_result.path} "
+                f"points={len(fan_tuning_result.curve)} "
+                f"cooling-headroom={_format_user_value(fan_tuning_result.payload.get('cooling_headroom_c'), 'C')} "
+                f"speed-reduction={_format_user_value(fan_tuning_result.payload.get('cooling_headroom_speed_reduction_pct'), '%')} "
+                f"exponent={_format_user_value(fan_tuning_result.payload.get('effective_exponential_power'), '', precision=2)}",
+            )
+            _log_user_stage(
+                log,
+                "Silent fan curve",
+                [
+                    f"Saved suggested curve with {len(fan_tuning_result.curve)} points.",
+                    (
+                        "Cooling headroom to "
+                        f"{_format_user_value(fan_tuning_result.payload.get('max_stock_curve_load_temperature_c'), 'C')} "
+                        f"safety target: {_format_user_value(fan_tuning_result.payload.get('cooling_headroom_c'), 'C')}."
+                    ),
+                    "This curve is not applied by default; normal runtime uses it only with --silent-fan-curve.",
+                ],
+            )
+            _log_fan_curve_ascii_chart(
+                log,
+                curve=fan_tuning_result.curve,
+                loaded_temperature_c=fan_tuning_result.payload.get(
+                    "load_anchor_temperature_c"
+                ),
+                load_anchor_fan_speed_pct=fan_tuning_result.payload.get(
+                    "load_anchor_fan_speed_pct"
+                ),
+            )
+    _log_user_stage(
+        log,
+        "Final voltage/frequency curve",
+        [
+            "The chart below shows the curve that will be saved.",
+            "'#' is the target curve, '.' is the stock/base curve, and '@' marks the final lock point.",
+        ],
+    )
+    _log_vf_ascii_chart(
+        log,
+        plan=final_plan,
+        target_clock_mhz=int(final_lock_clock_mhz),
+        candidate_voltage_mv=int(final_voltage_mv),
+    )
+    _log_vf_point_list(
+        log,
+        plan=final_plan,
+        label=f"final target={int(final_lock_clock_mhz)}MHz voltage={int(final_voltage_mv)}mV",
+    )
+    _log_final_summary(
+        log,
+        baseline_probe=stable_history[0] if stable_history else None,
+        final_probe=final_probe,
+        final_voltage_mv=int(final_voltage_mv),
+        final_lock_clock_mhz=int(final_lock_clock_mhz),
+        clock_drop_margin_pct=float(final_clock_drop_margin_pct),
+    )
+    _log_user_readable_final_summary(
+        log,
+        baseline_probe=stable_history[0] if stable_history else None,
+        final_probe=final_probe,
+        final_voltage_mv=int(final_voltage_mv),
+        final_lock_clock_mhz=int(final_lock_clock_mhz),
+        clock_drop_margin_pct=float(final_clock_drop_margin_pct),
+        curve_path=snapshot_path,
+    )
+    _log_phase(log, "final", f"curve-saved={snapshot_path}")
+    return _build_voltage_scan_result(
+        final_voltage_mv=int(final_voltage_mv),
+        final_lock_clock_mhz=int(final_lock_clock_mhz),
+        probe_history=probe_history,
+        stable_history=stable_history,
+        final_probe=final_probe,
+    )
+
+
+def _run_auto_uv_voltage_scan_impl(
     *,
     gpu_index,
     runtime_options,
@@ -1313,6 +2147,7 @@ def _run_auto_uv_voltage_scan_impl(  # pyright: ignore[reportGeneralTypeIssues]
             policy_controller=policy_controller,
         )
         clock_ceiling.apply()
+        power_limit_w = translated_gpu_policy.get("power_limit_w")
         _log_phase(
             log,
             "discover",
@@ -1332,11 +2167,10 @@ def _run_auto_uv_voltage_scan_impl(  # pyright: ignore[reportGeneralTypeIssues]
                 else ""
             )
             + (
-                f"power-limit={int(translated_gpu_policy['power_limit_w'])}W "
+                f"power-limit={int(power_limit_w)}W "
                 f"sat-floor={saturation_floor_w:.1f}W "
                 f"sat-samples={saturated_sample_count} "
-                if translated_gpu_policy.get("power_limit_w") is not None
-                and saturation_floor_w is not None
+                if power_limit_w is not None and saturation_floor_w is not None
                 else ""
             )
             + (
@@ -1505,783 +2339,59 @@ def _run_auto_uv_voltage_scan_impl(  # pyright: ignore[reportGeneralTypeIssues]
                 probes=probe_history,
             )
 
-        candidate_attempt_count = 0
-        failed_candidate_floor_mv = None
-        candidate_voltage_mv = int(first_candidate_voltage_mv)
-        non_improving_efficiency_streak = 0
-        pending_efficiency_stop_curve = None
-        while candidate_voltage_mv is not None:
-            candidate_attempt_count += 1
-            ratio = (
-                float(candidate_voltage_mv) / float(start_voltage_mv)
-                if int(start_voltage_mv) > 0
-                else 1.0
-            )
-            if ratio > _percent(AUTO_UV_VOLTAGE_PHASE_TUNING.coarse_voltage_pct):
-                phase = "coarse"
-            elif ratio > _percent(AUTO_UV_VOLTAGE_PHASE_TUNING.medium_voltage_pct):
-                phase = "medium"
-            else:
-                phase = "fine"
-            parameter_source_probe = _latest_non_companion_probe(stable_history)
-            reference_actual_voltage_mv = (
-                parameter_source_probe.avg_voltage_mv
-                if parameter_source_probe is not None
-                and parameter_source_probe.avg_voltage_mv is not None
-                else baseline_summary.avg_voltage_mv
-            )
-            candidate = _make_curve_candidate(
-                flattened_plan,
-                candidate_voltage_mv=int(candidate_voltage_mv),
-                target_clock_mhz=int(lock_clock_mhz),
-                label=f"voltage={candidate_voltage_mv}mV phase={phase}",
-            )
-            previous_stable_probe_for_iteration = stable_probe
-            _log_user_candidate_intro(
-                log,
-                attempt=candidate_attempt_count,
-                stable_voltage_mv=int(stable_voltage_mv),
-                stable_lock_clock_mhz=int(stable_lock_clock_mhz),
-                candidate_voltage_mv=int(candidate.candidate_voltage_mv),
-                candidate_lock_clock_mhz=int(candidate.target_clock_mhz),
-                start_voltage_mv=int(start_voltage_mv),
-                min_search_voltage_mv=int(min_search_voltage_mv),
-                phase=phase,
-            )
-            _log_phase(
-                log,
-                "candidate",
-                f"{candidate_attempt_count} "
-                f"stable={stable_voltage_mv}mV@{stable_lock_clock_mhz}MHz "
-                f"try={candidate.candidate_voltage_mv}mV@{candidate.target_clock_mhz}MHz "
-                f"step={candidate.candidate_voltage_mv - stable_voltage_mv:+d}mV "
-                f"shape={candidate.label} "
-                + f"{_describe_guardrails(stable_history, min_performance_core_clock_pct=float(min_performance_core_clock_pct))}",
-            )
-            _log_vf_ascii_chart(
-                log,
-                plan=candidate.plan,
-                target_clock_mhz=candidate.target_clock_mhz,
-                candidate_voltage_mv=candidate.candidate_voltage_mv,
-            )
-            _log_vf_point_list(
-                log,
-                plan=candidate.plan,
-                label=(
-                    f"candidate target={candidate.target_clock_mhz}MHz "
-                    f"voltage={candidate.candidate_voltage_mv}mV"
-                ),
-            )
-            if clock_ceiling is not None:
-                clock_ceiling.retarget(
-                    lock_clock_mhz=int(candidate.target_clock_mhz),
-                    lock_voltage_mv=int(candidate.candidate_voltage_mv),
-                )
-                _log_phase(log, "ceiling", clock_ceiling.describe())
-            probe_summary, probe_result = _probe_voltage_candidate(
-                reader=reader,
-                candidate_plan=candidate.plan,
-                candidate_voltage_mv=candidate.candidate_voltage_mv,
-                lock_clock_mhz=candidate.target_clock_mhz,
-                q2rtx_config=_stability_probe_config_for_voltage_band(
-                    q2rtx_config,
-                    initial_target_voltage_mv=int(start_voltage_mv),
-                    candidate_voltage_mv=int(candidate.candidate_voltage_mv),
-                ),
-                stable_history=stable_history,
-                initial_probe_clock_mhz=measured_clock_mhz,
-                nvml_session=nvml_session,
-                log=log,
-                phase_label="candidate",
-                power_limit_w=translated_gpu_policy.get("power_limit_w"),
-                use_power_limit_floor=(candidate_attempt_count <= 1),
-                min_performance_core_clock_pct=float(min_performance_core_clock_pct),
-                reset_plan=runtime_default_plan,
-            )
-            probe_history.append(probe_summary)
-            _log_benchmark(
-                log,
-                phase="candidate",
-                probe=probe_summary,
-                reference_probe=discovery_summary,
-                reference_label="initial",
-            )
-
-            if not probe_result.success:
-                failed_voltage_mv = int(candidate.candidate_voltage_mv)
-                low_frequency_failure = str(probe_result.reason).startswith(
-                    ("telemetry-live-core_clock", "telemetry-live-core_clock-avg")
-                )
-                if low_frequency_failure:
-                    apply_plan(reader, stable_plan)
-                    reader.refresh_points()
-                    restored_live_mv = nvml_session.read_live_voltage_mv()
-                    _log_phase(
-                        log,
-                        "final",
-                        f"low-frequency fail at {candidate.candidate_voltage_mv}mV; "
-                        f"finishing with previous stable {stable_voltage_mv}mV@{stable_lock_clock_mhz}MHz "
-                        f"restored-live-voltage={restored_live_mv if restored_live_mv is not None else 'n/a'}",
-                    )
-                    _log_user_candidate_result(
-                        log,
-                        attempt=candidate_attempt_count,
-                        decision="STOPPED",
-                        reason="This voltage could not hold the target core clock. The previous stable curve was restored.",
-                        initial_probe=discovery_summary,
-                        previous_probe=previous_stable_probe_for_iteration,
-                        candidate_probe=probe_summary,
-                        restored_voltage_mv=int(stable_voltage_mv),
-                        restored_lock_clock_mhz=int(stable_lock_clock_mhz),
-                    )
-                    break
-                recovery_candidate, recovery_summary, recovery_result = (
-                    _probe_stabilization_search(
-                        reader=reader,
-                        plan_source=source_result["plan"],
-                        failure_voltage_mv=failed_voltage_mv,
-                        failure_live_voltage_mv=probe_summary.live_voltage_after_mv,
-                        minimum_candidate_voltage_mv=_next_higher_voltage_bin(
-                            source_result["plan"], int(failed_voltage_mv)
-                        ),
-                        target_clock_mhz=int(candidate.target_clock_mhz),
-                        q2rtx_config=q2rtx_config,
-                        stable_history=stable_history,
-                        nvml_session=nvml_session,
-                        clock_ceiling=clock_ceiling,
-                        log=log,
-                        probe_history=probe_history,
-                        baseline_probe=discovery_summary,
-                        initial_target_voltage_mv=int(start_voltage_mv),
-                        initial_probe_clock_mhz=measured_clock_mhz,
-                        power_limit_w=translated_gpu_policy.get("power_limit_w"),
-                        min_performance_core_clock_pct=float(
-                            min_performance_core_clock_pct
-                        ),
-                        reset_plan=runtime_default_plan,
-                    )
-                )
-                recovery_accepted = False
-                if (
-                    recovery_candidate is not None
-                    and recovery_summary is not None
-                    and recovery_result is not None
-                ):
-                    stable_plan = recovery_candidate.plan
-                    stable_voltage_mv = int(recovery_candidate.candidate_voltage_mv)
-                    stable_lock_clock_mhz = int(recovery_candidate.target_clock_mhz)
-                    stable_probe = recovery_summary
-                    if not recovery_summary.used_companion_load:
-                        stable_history.append(recovery_summary)
-                        _write_latest_verified_uv_result(
-                            plan=stable_plan,
-                            lock_clock_mhz=int(stable_lock_clock_mhz),
-                            voltage_mv=int(stable_voltage_mv),
-                            probe=stable_probe,
-                        )
-                    _log_phase(
-                        log,
-                        "retest",
-                        "accepted " + _format_probe_summary(recovery_summary),
-                    )
-                    recovery_accepted = True
-
-                apply_plan(reader, stable_plan)
-                reader.refresh_points()
-                restored_live_mv = nvml_session.read_live_voltage_mv()
-                should_stop_descent = not recovery_accepted
-                _log_phase(
-                    log,
-                    "reject",
-                    f"candidate={candidate.candidate_voltage_mv}mV "
-                    f"shape={candidate.label} "
-                    f"reason={probe_result.reason} "
-                    f"probe={_format_probe_summary(probe_summary)} "
-                    f"restored={stable_voltage_mv}mV "
-                    f"restored-live-voltage={restored_live_mv if restored_live_mv is not None else 'n/a'}",
-                )
-                _log_user_candidate_result(
-                    log,
-                    attempt=candidate_attempt_count,
-                    decision="REJECTED"
-                    if should_stop_descent
-                    else "REJECTED, THEN RECOVERED",
-                    reason=(
-                        f"The probe failed: {probe_result.reason}. "
-                        + (
-                            "No safer replacement was found, so the scan will stop."
-                            if should_stop_descent
-                            else "A safer stable curve was found and will be used for the next step."
-                        )
-                    ),
-                    initial_probe=discovery_summary,
-                    previous_probe=previous_stable_probe_for_iteration,
-                    candidate_probe=probe_summary,
-                    restored_voltage_mv=int(stable_voltage_mv),
-                    restored_lock_clock_mhz=int(stable_lock_clock_mhz),
-                )
-                if should_stop_descent:
-                    break
-                failed_candidate_floor_mv = int(candidate.candidate_voltage_mv)
-                candidate_voltage_mv = _next_search_candidate_voltage_mv(
-                    plan=flattened_plan,
-                    start_voltage_mv=int(start_voltage_mv),
-                    stable_voltage_mv=int(stable_voltage_mv),
-                    reference_actual_voltage_mv=(
-                        _latest_non_companion_probe(stable_history).avg_voltage_mv
-                        if _latest_non_companion_probe(stable_history) is not None
-                        and _latest_non_companion_probe(stable_history).avg_voltage_mv
-                        is not None
-                        else reference_actual_voltage_mv
-                    ),
-                    preserve_vanilla_below_mv=preserve_vanilla_below_mv,
-                    min_search_voltage_mv=min_search_voltage_mv,
-                    failed_floor_voltage_mv=failed_candidate_floor_mv,
-                )
-                continue
-
-            evaluation_error = _evaluate_probe(
-                probe_summary,
-                stable_history=stable_history,
-                min_performance_core_clock_pct=float(min_performance_core_clock_pct),
-            )
-            if evaluation_error:
-                apply_plan(reader, stable_plan)
-                reader.refresh_points()
-                restored_live_mv = nvml_session.read_live_voltage_mv()
-                _log_phase(
-                    log,
-                    "reject",
-                    f"{evaluation_error} "
-                    f"candidate={candidate.candidate_voltage_mv}mV "
-                    f"shape={candidate.label} "
-                    f"probe={_format_probe_summary(probe_summary)} "
-                    f"restored={stable_voltage_mv}mV "
-                    f"restored-live-voltage={restored_live_mv if restored_live_mv is not None else 'n/a'}",
-                )
-                _log_user_candidate_result(
-                    log,
-                    attempt=candidate_attempt_count,
-                    decision="REJECTED",
-                    reason=f"This candidate passed the timedemo but failed a guardrail: {evaluation_error}. The previous stable curve was restored.",
-                    initial_probe=discovery_summary,
-                    previous_probe=previous_stable_probe_for_iteration,
-                    candidate_probe=probe_summary,
-                    restored_voltage_mv=int(stable_voltage_mv),
-                    restored_lock_clock_mhz=int(stable_lock_clock_mhz),
-                )
-                failed_candidate_floor_mv = int(candidate.candidate_voltage_mv)
-                candidate_voltage_mv = _next_search_candidate_voltage_mv(
-                    plan=flattened_plan,
-                    start_voltage_mv=int(start_voltage_mv),
-                    stable_voltage_mv=int(stable_voltage_mv),
-                    reference_actual_voltage_mv=reference_actual_voltage_mv,
-                    preserve_vanilla_below_mv=preserve_vanilla_below_mv,
-                    min_search_voltage_mv=min_search_voltage_mv,
-                    failed_floor_voltage_mv=failed_candidate_floor_mv,
-                )
-                continue
-
-            previous_stable_probe = stable_probe
-            efficiency_delta = _temperature_normalized_efficiency_delta(
-                previous_stable_probe,
-                probe_summary,
-            )
-            power_up_efficiency_down = _is_power_up_efficiency_down_regression(
-                previous_stable_probe,
-                probe_summary,
-                efficiency_delta,
-            )
-            stable_plan = candidate.plan
-            stable_voltage_mv = int(candidate.candidate_voltage_mv)
-            stable_lock_clock_mhz = int(candidate.target_clock_mhz)
-            stable_probe = probe_summary
-            if not probe_summary.used_companion_load:
-                stable_history.append(probe_summary)
-                _write_latest_verified_uv_result(
-                    plan=stable_plan,
-                    lock_clock_mhz=int(stable_lock_clock_mhz),
-                    voltage_mv=int(stable_voltage_mv),
-                    probe=stable_probe,
-                )
-
-            efficiency_improved = efficiency_delta.get("improved")
-            measured_voltage_close_to_requested = bool(
-                efficiency_delta.get("measured_voltage_close_to_requested")
-            )
-            voltage_drop_from_start_pct = (
-                (
-                    (float(start_voltage_mv) - float(candidate.candidate_voltage_mv))
-                    / float(start_voltage_mv)
-                )
-                * 100.0
-                if int(start_voltage_mv) > 0
-                else 0.0
-            )
-            efficiency_stop_allowed = float(voltage_drop_from_start_pct) >= float(
-                min_efficiency_stop_voltage_drop_pct
-            )
-            efficiency_stop_candidate = (
-                efficiency_stop_streak > 0
-                and (efficiency_improved is False or power_up_efficiency_down)
-                and measured_voltage_close_to_requested
-            )
-            if efficiency_stop_candidate:
-                non_improving_efficiency_streak += 1
-            elif efficiency_improved is True:
-                non_improving_efficiency_streak = 0
-                pending_efficiency_stop_curve = None
-            else:
-                non_improving_efficiency_streak = 0
-
-            if (
-                efficiency_stop_candidate
-                and efficiency_stop_allowed
-                and pending_efficiency_stop_curve is not None
-                and non_improving_efficiency_streak > efficiency_stop_streak
-            ):
-                efficiency_confirmations = max(0, non_improving_efficiency_streak - 1)
-                delta_pct = efficiency_delta.get("delta_pct")
-                use_current_curve = (
-                    not power_up_efficiency_down
-                    and delta_pct is not None
-                    and float(delta_pct) >= 0.0
-                )
-                if use_current_curve:
-                    stop_decision = "ACCEPTED, THEN STOPPED"
-                    stop_reason = (
-                        "This candidate passed and still slightly improved "
-                        "temperature-normalized FPS per watt, but the gain is now "
-                        "below the scan threshold. PenguinBurner is stopping here "
-                        "and using this lower-voltage curve."
-                    )
-                    stop_previous_probe = previous_stable_probe
-                else:
-                    stable_plan = pending_efficiency_stop_curve["plan"]
-                    stable_voltage_mv = int(pending_efficiency_stop_curve["voltage_mv"])
-                    stable_lock_clock_mhz = int(
-                        pending_efficiency_stop_curve["lock_clock_mhz"]
-                    )
-                    stable_probe = pending_efficiency_stop_curve["probe"]
-                    stop_decision = "ACCEPTED, THEN STOPPED AT PREVIOUS STEP"
-                    stop_reason = (
-                        "This candidate passed, but temperature-normalized FPS per watt "
-                        "failed to improve for a second effective voltage drop. "
-                        "PenguinBurner is using the previous stable curve."
-                    )
-                    stop_previous_probe = pending_efficiency_stop_curve["probe"]
-                _log_phase(
-                    log,
-                    "final",
-                    "temperature-normalized fps_per_w stopped improving "
-                    f"confirmations={efficiency_confirmations}/{efficiency_stop_streak} "
-                    f"candidate={candidate.candidate_voltage_mv}mV "
-                    f"using-current={str(use_current_curve).lower()} "
-                    f"final={stable_voltage_mv}mV@{stable_lock_clock_mhz}MHz "
-                    f"delta={efficiency_delta['delta_fps_per_w'] if efficiency_delta['delta_fps_per_w'] is not None else 'n/a'} "
-                    f"delta_pct={efficiency_delta['delta_pct'] if efficiency_delta['delta_pct'] is not None else 'n/a'} "
-                    f"requested-voltage-drop={efficiency_delta['requested_voltage_drop_mv'] if efficiency_delta['requested_voltage_drop_mv'] is not None else 'n/a'}mV "
-                    f"measured-voltage-drop={efficiency_delta['measured_voltage_drop_mv'] if efficiency_delta['measured_voltage_drop_mv'] is not None else 'n/a'}mV "
-                    f"temp-normalized-at={efficiency_delta['reference_temperature_c'] if efficiency_delta['reference_temperature_c'] is not None else 'n/a'}C",
-                )
-                _log_user_candidate_result(
-                    log,
-                    attempt=candidate_attempt_count,
-                    decision=stop_decision,
-                    reason=stop_reason,
-                    initial_probe=discovery_summary,
-                    previous_probe=stop_previous_probe,
-                    candidate_probe=probe_summary,
-                    restored_voltage_mv=int(stable_voltage_mv),
-                    restored_lock_clock_mhz=int(stable_lock_clock_mhz),
-                )
-                break
-
-            if efficiency_improved is True:
-                accepted_reason = (
-                    "This candidate passed stability, clock guardrails, and "
-                    "temperature-normalized FPS per watt still improved. "
-                    "PenguinBurner will try the next lower voltage."
-                )
-            elif efficiency_stop_candidate:
-                pending_efficiency_stop_curve = {
-                    "plan": stable_plan,
-                    "voltage_mv": int(stable_voltage_mv),
-                    "lock_clock_mhz": int(stable_lock_clock_mhz),
-                    "probe": stable_probe,
-                }
-                stop_floor_text = f"{float(min_efficiency_stop_voltage_drop_pct):.1f}%"
-                if power_up_efficiency_down:
-                    accepted_reason = (
-                        "This candidate passed stability and clock guardrails, but "
-                        "measured voltage went lower while temperature-normalized power rose "
-                        "and FPS per watt fell. PenguinBurner will still probe "
-                        f"{efficiency_stop_streak} more lower-voltage step(s) to confirm; "
-                        "if those also fail to improve, this curve will be used as final."
-                    )
-                else:
-                    accepted_reason = (
-                        "This candidate passed stability and clock guardrails, but "
-                        "temperature-normalized FPS per watt did not improve enough. "
-                        f"PenguinBurner will probe {efficiency_stop_streak} more lower-voltage "
-                        "step(s) to confirm; if those also fail to improve, this curve will be used as final."
-                    )
-                if not efficiency_stop_allowed:
-                    accepted_reason += (
-                        f" Early FPS/W stopping is disabled until the scan reaches at least "
-                        f"{stop_floor_text} below the starting voltage; this step is only "
-                        f"{float(voltage_drop_from_start_pct):.1f}% below start."
-                    )
-            elif (
-                efficiency_improved is False and not measured_voltage_close_to_requested
-            ):
-                requested_drop = efficiency_delta.get("requested_voltage_drop_mv")
-                measured_drop = efficiency_delta.get("measured_voltage_drop_mv")
-                requested_drop_text = (
-                    f"{float(requested_drop):.1f}mV"
-                    if requested_drop is not None
-                    else "not available"
-                )
-                measured_drop_text = (
-                    f"{float(measured_drop):.1f}mV"
-                    if measured_drop is not None
-                    else "not available"
-                )
-                accepted_reason = (
-                    "This candidate passed stability and clock guardrails. "
-                    "The requested voltage dropped, but measured loaded voltage did not "
-                    f"follow it closely enough (requested {requested_drop_text}, measured {measured_drop_text}), so the FPS/W stop "
-                    "rule is ignored for this step and PenguinBurner will try the next lower voltage."
-                )
-            else:
-                accepted_reason = (
-                    "This candidate passed stability and clock guardrails. "
-                    "PenguinBurner could not compute temperature-normalized FPS per watt "
-                    "for this step, so it will try the next lower voltage."
-                )
-            _log_phase(
-                log,
-                "accept",
-                f"shape={candidate.label} "
-                + _format_probe_summary(probe_summary)
-                + " "
-                + _describe_guardrails(
-                    stable_history,
-                    min_performance_core_clock_pct=float(
-                        min_performance_core_clock_pct
-                    ),
-                ),
-            )
-            _log_user_candidate_result(
-                log,
-                attempt=candidate_attempt_count,
-                decision="ACCEPTED",
-                reason=accepted_reason,
-                initial_probe=discovery_summary,
-                previous_probe=previous_stable_probe,
-                candidate_probe=probe_summary,
-                restored_voltage_mv=int(stable_voltage_mv),
-                restored_lock_clock_mhz=int(stable_lock_clock_mhz),
-            )
-            candidate_voltage_mv = _next_search_candidate_voltage_mv(
-                plan=flattened_plan,
-                start_voltage_mv=int(start_voltage_mv),
-                stable_voltage_mv=int(stable_voltage_mv),
-                reference_actual_voltage_mv=(
-                    _latest_non_companion_probe(stable_history).avg_voltage_mv
-                    if _latest_non_companion_probe(stable_history) is not None
-                    and _latest_non_companion_probe(stable_history).avg_voltage_mv
-                    is not None
-                    else reference_actual_voltage_mv
-                ),
-                preserve_vanilla_below_mv=preserve_vanilla_below_mv,
-                min_search_voltage_mv=min_search_voltage_mv,
-                failed_floor_voltage_mv=failed_candidate_floor_mv,
-            )
-            continue
-
-        _log_phase(
-            log,
-            "final",
-            f"last-stable={stable_voltage_mv}mV@{stable_lock_clock_mhz}MHz",
-        )
-        last_stable_path = _write_uv_result_snapshot(
-            plan=stable_plan,
-            lock_clock_mhz=int(stable_lock_clock_mhz),
-            voltage_mv=int(stable_voltage_mv),
-            probe=stable_probe,
-            reason="last-stable",
-        )
-        _log_phase(log, "final", f"last-stable-saved={last_stable_path}")
-        final_voltage_mv = stable_voltage_mv
-        final_lock_clock_mhz = stable_lock_clock_mhz
-        final_plan = stable_plan
-        final_stable_path = _write_stable_uv_result(
-            plan=final_plan,
-            lock_clock_mhz=int(final_lock_clock_mhz),
-            voltage_mv=int(final_voltage_mv),
-            probe=stable_probe,
-            label="final",
-        )
-        _log_phase(log, "final", f"stable-config-saved={final_stable_path}")
-        final_saved_path = _write_saved_uv_state(
-            plan=final_plan,
-            lock_clock_mhz=int(final_lock_clock_mhz),
-            voltage_mv=int(final_voltage_mv),
-            probe=stable_probe,
-            label="best-undervolt",
-        )
-        _log_phase(log, "final", f"saved={final_saved_path}")
-        if final_plan is not None:
-            apply_plan(reader, final_plan)
-            reader.refresh_points()
-        final_q2rtx_duration_s, final_cuda_duration_s = _budget_final_probe_durations(
-            int(final_verification_duration_s)
-        )
-        final_verify_config = _normalize_probe_config(
-            replace(
-                q2rtx_config,
-                timedemo_loops=None,
-                duration_s=int(final_q2rtx_duration_s),
-                companion_command=_cuda_bruteforce_companion_command(
-                    gpu_index=int(q2rtx_config.gpu_index),
-                    duration_s=int(final_cuda_duration_s),
-                ),
-                single_pass_timeout_s=max(
-                    float(q2rtx_config.single_pass_timeout_s),
-                    float(final_verification_duration_s)
-                    + AUTO_UV_PROBE_TUNING.long_timeout_buffer_s,
-                ),
-            )
-        )
-        final_probe = None
-        while (
-            final_plan is not None
-            and final_voltage_mv is not None
-            and final_lock_clock_mhz is not None
-        ):
-            _log_phase(
-                log,
-                "final-verify",
-                f"starting total-duration={int(final_verification_duration_s)}s "
-                f"q2rtx-duration={int(final_q2rtx_duration_s)}s "
-                f"cuda-duration={int(final_cuda_duration_s)}s "
-                f"target={final_lock_clock_mhz}MHz voltage={final_voltage_mv}mV",
-            )
-            _log_user_stage(
-                log,
-                "Final long verification",
-                [
-                    f"Candidate chosen for final check: {int(final_lock_clock_mhz)}MHz at {int(final_voltage_mv)}mV.",
-                    f"Running about {int(final_q2rtx_duration_s)}s of Q2RTX plus {int(final_cuda_duration_s)}s of CUDA load.",
-                    "If this fails, PenguinBurner will try to recover to the nearest safer stable curve.",
-                ],
-            )
-            if clock_ceiling is not None:
-                clock_ceiling.retarget(
-                    lock_clock_mhz=int(final_lock_clock_mhz),
-                    lock_voltage_mv=int(final_voltage_mv),
-                )
-                _log_phase(log, "ceiling", clock_ceiling.describe())
-            final_probe, final_result = _probe_voltage_candidate(
-                reader=reader,
-                candidate_plan=final_plan,
-                candidate_voltage_mv=int(final_voltage_mv),
-                lock_clock_mhz=int(final_lock_clock_mhz),
-                q2rtx_config=final_verify_config,
-                stable_history=stable_history,
-                initial_probe_clock_mhz=measured_clock_mhz,
-                nvml_session=nvml_session,
-                log=log,
-                phase_label="final-verify",
-                power_limit_w=translated_gpu_policy.get("power_limit_w"),
-                min_performance_core_clock_pct=float(min_performance_core_clock_pct),
-                reset_plan=runtime_default_plan,
-            )
-            probe_history.append(final_probe)
-            _log_benchmark(
-                log,
-                phase="final-verify",
-                probe=final_probe,
-                reference_probe=discovery_summary,
-                reference_label="initial",
-            )
-            if final_result.success:
-                final_error = _evaluate_probe(
-                    final_probe,
-                    stable_history=stable_history,
-                    min_performance_core_clock_pct=float(
-                        min_performance_core_clock_pct
-                    ),
-                )
-                if not final_error:
-                    _write_latest_verified_uv_result(
-                        plan=final_plan,
-                        lock_clock_mhz=int(final_lock_clock_mhz),
-                        voltage_mv=int(final_voltage_mv),
-                        probe=final_probe,
-                    )
-                    break
-                _log_phase(log, "final-verify", f"rejected {final_error}")
-            recovery_candidate, recovery_summary, recovery_result = (
-                _probe_stabilization_search(
-                    reader=reader,
-                    plan_source=source_result["plan"],
-                    failure_voltage_mv=int(final_voltage_mv),
-                    failure_live_voltage_mv=final_probe.live_voltage_after_mv,
-                    minimum_candidate_voltage_mv=_next_higher_voltage_bin(
-                        source_result["plan"], int(final_voltage_mv)
-                    ),
-                    target_clock_mhz=int(final_lock_clock_mhz),
-                    q2rtx_config=q2rtx_config,
-                    stable_history=stable_history,
-                    nvml_session=nvml_session,
-                    clock_ceiling=clock_ceiling,
-                    log=log,
-                    probe_history=probe_history,
-                    baseline_probe=discovery_summary,
-                    initial_target_voltage_mv=int(start_voltage_mv),
-                    initial_probe_clock_mhz=measured_clock_mhz,
-                    power_limit_w=translated_gpu_policy.get("power_limit_w"),
-                    min_performance_core_clock_pct=float(
-                        min_performance_core_clock_pct
-                    ),
-                    reset_plan=runtime_default_plan,
-                )
-            )
-            if (
-                recovery_candidate is None
-                or recovery_summary is None
-                or recovery_result is None
-            ):
-                raise AutoUvError(
-                    "final long verification failed and stabilization recovery could not find a stable point"
-                )
-            final_plan = recovery_candidate.plan
-            final_voltage_mv = int(recovery_candidate.candidate_voltage_mv)
-            final_lock_clock_mhz = int(recovery_candidate.target_clock_mhz)
-            stable_plan = final_plan
-            stable_voltage_mv = final_voltage_mv
-            stable_lock_clock_mhz = final_lock_clock_mhz
-            stable_probe = recovery_summary
-            if not recovery_summary.used_companion_load:
-                stable_history.append(recovery_summary)
-                _write_latest_verified_uv_result(
-                    plan=stable_plan,
-                    lock_clock_mhz=int(stable_lock_clock_mhz),
-                    voltage_mv=int(stable_voltage_mv),
-                    probe=stable_probe,
-                )
-        snapshot_path = _write_final_curve_snapshot(
-            plan=final_plan,
-            lock_clock_mhz=int(final_lock_clock_mhz),
-            voltage_mv=int(final_voltage_mv),
-            probe=final_probe,
-        )
-        fan_tuning_result = write_auto_uv_fan_payload(
-            final_probe=final_probe,
-            probes=probe_history,
-        )
-        if fan_tuning_result is not None:
-            if fan_tuning_result.blocked:
-                loaded_temp = fan_tuning_result.payload.get("loaded_temperature_c")
-                limit_temp = fan_tuning_result.payload.get(
-                    "max_stock_curve_load_temperature_c"
-                )
-                loaded_text = _format_user_value(loaded_temp, "C")
-                limit_text = _format_user_value(limit_temp, "C")
-                reason = fan_tuning_result.block_reason or "unknown"
-                _log_phase(
-                    log,
-                    "fan-tune",
-                    f"curve-blocked reason={reason} loaded-temp={loaded_text} "
-                    f"limit={limit_text} marker={fan_tuning_result.path}",
-                )
-                _log_user_stage(
-                    log,
-                    "Silent fan curve skipped",
-                    [
-                        f"Final long-run load temperature was {loaded_text}.",
-                        f"The safety limit for generating a quieter fan curve is {limit_text}.",
-                        "PenguinBurner will not generate a silent fan curve because reducing fan speed here could overheat the GPU.",
-                    ],
-                )
-            else:
-                _log_phase(
-                    log,
-                    "fan-tune",
-                    f"curve-saved={fan_tuning_result.path} "
-                    f"points={len(fan_tuning_result.curve)} "
-                    f"cooling-headroom={_format_user_value(fan_tuning_result.payload.get('cooling_headroom_c'), 'C')} "
-                    f"speed-reduction={_format_user_value(fan_tuning_result.payload.get('cooling_headroom_speed_reduction_pct'), '%')} "
-                    f"exponent={_format_user_value(fan_tuning_result.payload.get('effective_exponential_power'), '', precision=2)}",
-                )
-                _log_user_stage(
-                    log,
-                    "Silent fan curve",
-                    [
-                        f"Saved suggested curve with {len(fan_tuning_result.curve)} points.",
-                        (
-                            "Cooling headroom to "
-                            f"{_format_user_value(fan_tuning_result.payload.get('max_stock_curve_load_temperature_c'), 'C')} "
-                            f"safety target: {_format_user_value(fan_tuning_result.payload.get('cooling_headroom_c'), 'C')}."
-                        ),
-                        "This curve is not applied by default; normal runtime uses it only with --silent-fan-curve.",
-                    ],
-                )
-                _log_fan_curve_ascii_chart(
-                    log,
-                    curve=fan_tuning_result.curve,
-                    loaded_temperature_c=fan_tuning_result.payload.get(
-                        "load_anchor_temperature_c"
-                    ),
-                    load_anchor_fan_speed_pct=fan_tuning_result.payload.get(
-                        "load_anchor_fan_speed_pct"
-                    ),
-                )
-        _log_user_stage(
-            log,
-            "Final voltage/frequency curve",
-            [
-                "The chart below shows the curve that will be saved.",
-                "'#' is the target curve, '.' is the stock/base curve, and '@' marks the final lock point.",
-            ],
-        )
-        _log_vf_ascii_chart(
-            log,
-            plan=final_plan,
-            target_clock_mhz=int(final_lock_clock_mhz),
-            candidate_voltage_mv=int(final_voltage_mv),
-        )
-        _log_vf_point_list(
-            log,
-            plan=final_plan,
-            label=f"final target={int(final_lock_clock_mhz)}MHz voltage={int(final_voltage_mv)}mV",
-        )
-        _log_final_summary(
-            log,
-            baseline_probe=stable_history[0] if stable_history else None,
-            final_probe=final_probe,
-            final_voltage_mv=int(final_voltage_mv),
-            final_lock_clock_mhz=int(final_lock_clock_mhz),
-            clock_drop_margin_pct=float(final_clock_drop_margin_pct),
-        )
-        _log_user_readable_final_summary(
-            log,
-            baseline_probe=stable_history[0] if stable_history else None,
-            final_probe=final_probe,
-            final_voltage_mv=int(final_voltage_mv),
-            final_lock_clock_mhz=int(final_lock_clock_mhz),
-            clock_drop_margin_pct=float(final_clock_drop_margin_pct),
-            curve_path=snapshot_path,
-        )
-        _log_phase(log, "final", f"curve-saved={snapshot_path}")
-        return _build_voltage_scan_result(
-            final_voltage_mv=int(final_voltage_mv),
-            final_lock_clock_mhz=int(final_lock_clock_mhz),
-            probe_history=probe_history,
+        sweep_result = _run_candidate_sweep(
+            log=log,
+            reader=reader,
+            flattened_plan=flattened_plan,
+            start_voltage_mv=start_voltage_mv,
+            stable_plan=stable_plan,
+            stable_voltage_mv=stable_voltage_mv,
+            stable_lock_clock_mhz=stable_lock_clock_mhz,
+            stable_probe=stable_probe,
             stable_history=stable_history,
-            final_probe=final_probe,
+            probe_history=probe_history,
+            first_candidate_voltage_mv=first_candidate_voltage_mv,
+            discovery_summary=discovery_summary,
+            lock_clock_mhz=lock_clock_mhz,
+            q2rtx_config=q2rtx_config,
+            measured_clock_mhz=measured_clock_mhz,
+            nvml_session=nvml_session,
+            translated_gpu_policy=translated_gpu_policy,
+            runtime_default_plan=runtime_default_plan,
+            clock_ceiling=clock_ceiling,
+            source_result=source_result,
+            min_performance_core_clock_pct=min_performance_core_clock_pct,
+            min_search_voltage_mv=min_search_voltage_mv,
+            preserve_vanilla_below_mv=preserve_vanilla_below_mv,
+            min_efficiency_stop_voltage_drop_pct=min_efficiency_stop_voltage_drop_pct,
+            efficiency_stop_streak=efficiency_stop_streak,
+        )
+        stable_plan = sweep_result["stable_plan"]
+        stable_voltage_mv = sweep_result["stable_voltage_mv"]
+        stable_lock_clock_mhz = sweep_result["stable_lock_clock_mhz"]
+        stable_probe = sweep_result["stable_probe"]
+
+        return _run_final_verification_and_save(
+            log=log,
+            reader=reader,
+            stable_plan=stable_plan,
+            stable_voltage_mv=stable_voltage_mv,
+            stable_lock_clock_mhz=stable_lock_clock_mhz,
+            stable_probe=stable_probe,
+            stable_history=stable_history,
+            probe_history=probe_history,
+            q2rtx_config=q2rtx_config,
+            final_verification_duration_s=final_verification_duration_s,
+            source_result=source_result,
+            start_voltage_mv=start_voltage_mv,
+            measured_clock_mhz=measured_clock_mhz,
+            nvml_session=nvml_session,
+            clock_ceiling=clock_ceiling,
+            discovery_summary=discovery_summary,
+            translated_gpu_policy=translated_gpu_policy,
+            min_performance_core_clock_pct=min_performance_core_clock_pct,
+            runtime_default_plan=runtime_default_plan,
+            final_clock_drop_margin_pct=final_clock_drop_margin_pct,
         )
     except StabilityTestError as exc:
         if stable_plan is not None:
